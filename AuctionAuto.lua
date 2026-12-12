@@ -1,5 +1,6 @@
 -- AuctionAuto.lua  (Luau, chạy trong executor có getgenv; firesignal là tùy chọn)
 -- Quét tab SELL của Auction House, điền giá + thời gian, bấm START, spam tới khi đăng được.
+-- Có menu (GUI) điều khiển: RightCtrl ẩn/hiện, phím End để dừng.
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
 local GuiService = game:GetService("GuiService")
@@ -35,6 +36,7 @@ local CONFIG = {
 	CLICK_MODE = "auto",       -- "auto" | "signal" | "mouse"
 	MOUSE_OFFSET = Vector2.new(0, 0), -- chỉnh nếu click chuột lệch (inset thanh trên)
 	STOP_KEY = Enum.KeyCode.End,
+	AUTO_START = false,        -- true: tự chạy ngay khi nạp script (không cần bấm nút trên menu)
 
 	-- Ghi đè khi heuristic sai; mỗi cái là function trả Instance. Ví dụ:
 	-- tileContainer = function() return playerGui.<TênGui>.<...>.Grid end   (đường dẫn lấy từ DUMP_ONLY)
@@ -43,10 +45,24 @@ local CONFIG = {
 
 local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
-local running = true
+local running = false
 local skipped = {}
 
-local function log(...) print("[AuctionAuto]", ...) end
+local setStatus = function() end -- được gán lại khi menu tạo xong
+local function joinArgs(...)
+	local t = table.pack(...)
+	for i = 1, t.n do t[i] = tostring(t[i]) end
+	return table.concat(t, " ", 1, t.n)
+end
+local function log(...)
+	print("[AuctionAuto]", ...)
+	setStatus(joinArgs(...))
+end
+local rawWarn = warn
+local function warn(...)
+	rawWarn(...)
+	setStatus(joinArgs(...))
+end
 
 local function clean(s)
 	s = tostring(s or "")
@@ -564,13 +580,236 @@ local function main()
 	log("đã dừng; đăng được", listed, "món")
 end
 
-local conn = UIS.InputBegan:Connect(function(input, gpe)
-	if not gpe and input.KeyCode == CONFIG.STOP_KEY then running = false end
-end)
+-- ---------- MENU (GUI) ----------
+local function guiParent()
+	local ok, h = pcall(function() return gethui and gethui() end)
+	if ok and h then return h end
+	local ok2, cg = pcall(function() return game:GetService("CoreGui") end)
+	if ok2 and cg then
+		local probe = Instance.new("Folder")
+		local okp = pcall(function() probe.Parent = cg end)
+		probe:Destroy()
+		if okp then return cg end
+	end
+	return playerGui
+end
 
-env.AuctionAuto = {
-	stop = function() running = false conn:Disconnect() end,
-	config = CONFIG,
+local function mk(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in props do o[k] = v end
+	o.Parent = parent
+	return o
+end
+
+local DURATIONS = { "15M", "30M", "1H", "2H" }
+local C = {
+	bg = Color3.fromRGB(28, 28, 34), field = Color3.fromRGB(45, 45, 54),
+	text = Color3.fromRGB(235, 235, 240), dim = Color3.fromRGB(150, 150, 160),
+	blue = Color3.fromRGB(60, 100, 190), green = Color3.fromRGB(40, 140, 80),
+	red = Color3.fromRGB(170, 60, 60),
 }
 
-task.spawn(main)
+local parentGui = guiParent()
+local oldGui = parentGui:FindFirstChild("AuctionAutoGui")
+if oldGui then oldGui:Destroy() end
+
+local gui = mk("ScreenGui", { Name = "AuctionAutoGui", ResetOnSpawn = false, DisplayOrder = 999, IgnoreGuiInset = true }, nil)
+pcall(function() if syn and syn.protect_gui then syn.protect_gui(gui) end end)
+gui.Parent = parentGui
+
+local frame = mk("Frame", {
+	Size = UDim2.fromOffset(260, 0), AutomaticSize = Enum.AutomaticSize.Y,
+	Position = UDim2.fromOffset(20, 80), BackgroundColor3 = C.bg, BorderSizePixel = 0,
+}, gui)
+mk("UICorner", { CornerRadius = UDim.new(0, 8) }, frame)
+mk("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8) }, frame)
+mk("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, frame)
+
+local order = 0
+local function nextOrder() order += 1 return order end
+
+local titleBar = mk("Frame", { Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, LayoutOrder = nextOrder() }, frame)
+mk("TextLabel", {
+	Size = UDim2.new(1, -28, 1, 0), BackgroundTransparency = 1, Text = "Auction Auto  (RightCtrl: ẩn/hiện)",
+	TextColor3 = C.text, Font = Enum.Font.GothamBold, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left,
+}, titleBar)
+local closeBtn = mk("TextButton", {
+	Size = UDim2.fromOffset(24, 24), Position = UDim2.new(1, -24, 0, 0), Text = "X",
+	BackgroundColor3 = C.red, TextColor3 = C.text, Font = Enum.Font.GothamBold, TextSize = 12, BorderSizePixel = 0,
+}, titleBar)
+mk("UICorner", { CornerRadius = UDim.new(0, 5) }, closeBtn)
+
+local function label(text)
+	return mk("TextLabel", {
+		Size = UDim2.new(1, 0, 0, 14), BackgroundTransparency = 1, Text = text, TextColor3 = C.dim,
+		Font = Enum.Font.Gotham, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = nextOrder(),
+	}, frame)
+end
+
+local function box(default, placeholder)
+	local b = mk("TextBox", {
+		Size = UDim2.new(1, 0, 0, 26), BackgroundColor3 = C.field, Text = default, PlaceholderText = placeholder,
+		ClearTextOnFocus = false, TextColor3 = C.text, PlaceholderColor3 = C.dim, Font = Enum.Font.Gotham,
+		TextSize = 12, BorderSizePixel = 0, LayoutOrder = nextOrder(),
+	}, frame)
+	mk("UICorner", { CornerRadius = UDim.new(0, 5) }, b)
+	return b
+end
+
+local function button(text, color)
+	local b = mk("TextButton", {
+		Size = UDim2.new(1, 0, 0, 28), BackgroundColor3 = color, Text = text, TextColor3 = C.text,
+		Font = Enum.Font.GothamBold, TextSize = 12, BorderSizePixel = 0, AutoButtonColor = true, LayoutOrder = nextOrder(),
+	}, frame)
+	mk("UICorner", { CornerRadius = UDim.new(0, 5) }, b)
+	return b
+end
+
+local function toggle(name, key)
+	local b = button("", C.field)
+	local function paint()
+		local on = CONFIG[key] and true or false
+		b.Text = ("%s: %s"):format(name, on and "BẬT" or "TẮT")
+		b.BackgroundColor3 = on and C.green or C.red
+	end
+	b.Activated:Connect(function()
+		CONFIG[key] = not CONFIG[key]
+		paint()
+	end)
+	paint()
+end
+
+label("Giá khởi điểm (số, 1.5K, hoặc MIN)")
+local priceBox = box(tostring(CONFIG.START_PRICE), "vd: 100")
+
+local durIdx = table.find(DURATIONS, CONFIG.DURATION) or 1
+local durBtn = button("Thời gian: " .. DURATIONS[durIdx] .. "  (bấm để đổi)", C.blue)
+durBtn.Activated:Connect(function()
+	durIdx = durIdx % #DURATIONS + 1
+	durBtn.Text = "Thời gian: " .. DURATIONS[durIdx] .. "  (bấm để đổi)"
+end)
+
+label("Chỉ đăng món chứa (cách nhau dấu phẩy)")
+local onlyBox = box(table.concat(CONFIG.ONLY_IF_CONTAINS, ", "), "trống = đăng mọi món")
+label("Bỏ qua món chứa (cách nhau dấu phẩy)")
+local skipBox = box(table.concat(CONFIG.SKIP_IF_CONTAINS, ", "), "vd: KEY, TOKEN")
+
+toggle("Chạy thử (không bấm Start)", "DRY_RUN")
+toggle("Spam nút Start", "SPAM")
+
+local startBtn = button("▶ BẮT ĐẦU", C.green)
+local statusLbl = mk("TextLabel", {
+	Size = UDim2.new(1, 0, 0, 64), BackgroundColor3 = C.field, TextColor3 = C.text, Font = Enum.Font.Gotham,
+	TextSize = 11, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+	Text = "Mở Auction House ở tab SELL, chỉnh thông số rồi bấm BẮT ĐẦU. Phím End để dừng.",
+	BorderSizePixel = 0, LayoutOrder = nextOrder(),
+}, frame)
+mk("UICorner", { CornerRadius = UDim.new(0, 5) }, statusLbl)
+mk("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6), PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 4) }, statusLbl)
+
+setStatus = function(msg)
+	if statusLbl and statusLbl.Parent then statusLbl.Text = string.sub(msg, 1, 220) end
+end
+
+-- kéo menu bằng thanh tiêu đề
+local dragging, dragStart, startPos = false, nil, nil
+titleBar.InputBegan:Connect(function(i)
+	if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+		dragging, dragStart, startPos = true, i.Position, frame.Position
+		i.Changed:Connect(function()
+			if i.UserInputState == Enum.UserInputState.End then dragging = false end
+		end)
+	end
+end)
+local dragConn = UIS.InputChanged:Connect(function(i)
+	if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+		local d = i.Position - dragStart
+		frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+	end
+end)
+
+-- ---------- điều khiển ----------
+local function splitList(s)
+	local t = {}
+	for w in tostring(s):gmatch("[^,]+") do
+		local v = (w:gsub("^%s+", ""):gsub("%s+$", ""))
+		if v ~= "" then t[#t + 1] = v end
+	end
+	return t
+end
+
+local function applyConfig()
+	local txt = (priceBox.Text:upper():gsub("%s", ""))
+	if txt == "MIN" then
+		CONFIG.START_PRICE = "MIN"
+	else
+		local v = parseAbbrev(txt)
+		if not v or v <= 0 then
+			setStatus("Giá không hợp lệ: nhập số (vd 100, 1.5K) hoặc MIN")
+			return false
+		end
+		CONFIG.START_PRICE = v
+	end
+	CONFIG.DURATION = DURATIONS[durIdx]
+	CONFIG.ONLY_IF_CONTAINS = splitList(onlyBox.Text)
+	CONFIG.SKIP_IF_CONTAINS = splitList(skipBox.Text)
+	return true
+end
+
+local active = false
+local function paintStart()
+	if active then
+		startBtn.Text = "■ DỪNG"
+		startBtn.BackgroundColor3 = C.red
+	else
+		startBtn.Text = "▶ BẮT ĐẦU"
+		startBtn.BackgroundColor3 = C.green
+	end
+end
+
+local function startRun()
+	if active then return end
+	if not applyConfig() then return end
+	active = true
+	running = true
+	skipped = {}
+	paintStart()
+	task.spawn(function()
+		local ok, err = pcall(main)
+		if not ok then warn("lỗi script:", err) end
+		running = false
+		active = false
+		paintStart()
+	end)
+end
+
+startBtn.Activated:Connect(function()
+	if active then
+		running = false
+		setStatus("Đang dừng...")
+	else
+		startRun()
+	end
+end)
+
+local conn = UIS.InputBegan:Connect(function(input, gpe)
+	if gpe then return end
+	if input.KeyCode == CONFIG.STOP_KEY then
+		running = false
+	elseif input.KeyCode == Enum.KeyCode.RightControl then
+		frame.Visible = not frame.Visible
+	end
+end)
+
+local function shutdown()
+	running = false
+	pcall(function() conn:Disconnect() end)
+	pcall(function() dragConn:Disconnect() end)
+	pcall(function() gui:Destroy() end)
+end
+closeBtn.Activated:Connect(shutdown)
+
+env.AuctionAuto = { stop = shutdown, start = startRun, config = CONFIG }
+
+log("menu đã sẵn sàng. Nếu không thấy menu: bấm RightCtrl, hoặc xem console (F9).")
+if CONFIG.AUTO_START then startRun() end
