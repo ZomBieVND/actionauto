@@ -681,15 +681,21 @@ local order = 0
 local function nextOrder() order += 1 return order end
 
 local titleBar = mk("Frame", { Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, LayoutOrder = nextOrder() }, frame)
-mk("TextLabel", {
-	Size = UDim2.new(1, -28, 1, 0), BackgroundTransparency = 1, Text = "Auction Auto  (RightCtrl: ẩn/hiện)",
+local titleLbl = mk("TextLabel", {
+	Size = UDim2.new(1, -56, 1, 0), BackgroundTransparency = 1, Text = "Auction Auto  (RightCtrl: ẩn/hiện)",
 	TextColor3 = C.text, Font = Enum.Font.GothamBold, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left,
+	TextTruncate = Enum.TextTruncate.AtEnd,
 }, titleBar)
 local closeBtn = mk("TextButton", {
 	Size = UDim2.fromOffset(24, 24), Position = UDim2.new(1, -24, 0, 0), Text = "X",
 	BackgroundColor3 = C.red, TextColor3 = C.text, Font = Enum.Font.GothamBold, TextSize = 12, BorderSizePixel = 0,
 }, titleBar)
 mk("UICorner", { CornerRadius = UDim.new(0, 5) }, closeBtn)
+local minBtn = mk("TextButton", {
+	Size = UDim2.fromOffset(24, 24), Position = UDim2.new(1, -52, 0, 0), Text = "–",
+	BackgroundColor3 = C.blue, TextColor3 = C.text, Font = Enum.Font.GothamBold, TextSize = 14, BorderSizePixel = 0,
+}, titleBar)
+mk("UICorner", { CornerRadius = UDim.new(0, 5) }, minBtn)
 
 local function label(text)
 	return mk("TextLabel", {
@@ -757,7 +763,7 @@ end
 local allBtn, noneBtn, clearBtn = smallBtn("Chọn hết", 1), smallBtn("Bỏ chọn hết", 2), smallBtn("Xoá danh sách", 3)
 
 local listFrame = mk("ScrollingFrame", {
-	Size = UDim2.new(1, 0, 0, 170), BackgroundColor3 = C.field, BorderSizePixel = 0, ScrollBarThickness = 4,
+	Size = UDim2.new(1, 0, 0, 130), BackgroundColor3 = C.field, BorderSizePixel = 0, ScrollBarThickness = 4,
 	CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y, LayoutOrder = nextOrder(),
 }, frame)
 mk("UICorner", { CornerRadius = UDim.new(0, 5) }, listFrame)
@@ -781,6 +787,26 @@ mk("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6), P
 setStatus = function(msg)
 	if statusLbl and statusLbl.Parent then statusLbl.Text = string.sub(msg, 1, 240) end
 end
+
+-- đưa nút BẮT ĐẦU và dòng trạng thái lên ngay dưới thanh tiêu đề (màn hình nhỏ không bị mất nút)
+titleBar.LayoutOrder = -3
+startBtn.LayoutOrder = -2
+statusLbl.LayoutOrder = -1
+
+-- thu nhỏ: chỉ còn thanh tiêu đề + nút BẮT ĐẦU/DỪNG + dòng trạng thái
+local minimized = false
+local keepWhenMin = { [titleBar] = true, [startBtn] = true, [statusLbl] = true }
+local function setMinimized(v)
+	minimized = v
+	for _, c in frame:GetChildren() do
+		if c:IsA("GuiObject") and not keepWhenMin[c] then c.Visible = not v end
+	end
+	frame.Size = UDim2.fromOffset(v and 220 or 300, 0)
+	statusLbl.Size = UDim2.new(1, 0, 0, v and 44 or 72)
+	titleLbl.Text = v and "Auction Auto" or "Auction Auto  (RightCtrl: ẩn/hiện)"
+	minBtn.Text = v and "+" or "–"
+end
+minBtn.Activated:Connect(function() setMinimized(not minimized) end)
 
 -- kéo menu bằng thanh tiêu đề
 local dragging, dragStart, startPos = false, nil, nil
@@ -892,6 +918,7 @@ local function scanItems()
 	scanning = true
 	confirmAll = false
 	scanBtn.Text = "Dừng quét"
+	setMinimized(true)
 	task.spawn(function()
 		local total = 0
 		local ok, err = pcall(function()
@@ -933,6 +960,7 @@ local function scanItems()
 		scanning = false
 		scanBtn.Text = "Quét món trong túi"
 		rebuildList()
+		setMinimized(false)
 		if ok then
 			setStatus(("Quét xong: %d loại món (%d ô). Tick món muốn bán rồi bấm BẮT ĐẦU."):format(#picker.list, total))
 		else
@@ -1007,6 +1035,7 @@ local function startRun()
 	running = true
 	confirmAll = false
 	skipped = {}
+	setMinimized(true)
 	paintStart()
 	task.spawn(function()
 		local ok, err = pcall(main)
@@ -1050,7 +1079,7 @@ local function shutdown()
 end
 closeBtn.Activated:Connect(shutdown)
 
-env.AuctionAuto = { stop = shutdown, start = startRun, scan = scanItems, config = CONFIG, picker = picker }
+env.AuctionAuto = { minimize = setMinimized, stop = shutdown, start = startRun, scan = scanItems, config = CONFIG, picker = picker }
 
 updatePickLabel()
 log("menu đã sẵn sàng. Nếu không thấy menu: bấm RightCtrl, hoặc xem console (F9).")
