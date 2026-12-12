@@ -27,26 +27,51 @@ gui.DisplayOrder = 999
 local ok, hidden = pcall(function() return gethui() end)
 gui.Parent = (ok and hidden) or player:WaitForChild("PlayerGui")
 
-local panel = Instance.new("Frame")
-panel.Size = UDim2.new(0, 260, 0, 250)
-panel.Position = UDim2.new(1, -270, 0.28, 0)
-panel.BackgroundColor3 = Color3.fromRGB(25, 25, 35)
+local function make(class, parent, x, y, w, h, text)
+    local obj = Instance.new(class)
+    obj.Position = UDim2.new(0, x, 0, y)
+    obj.Size = UDim2.new(0, w, 0, h)
+    obj.BackgroundColor3 = Color3.fromRGB(45, 55, 95)
+    obj.BorderSizePixel = 0
+    if text then
+        obj.Text = text
+        obj.TextColor3 = Color3.new(1, 1, 1)
+        obj.Font = Enum.Font.GothamBold
+        obj.TextSize = 12
+        obj.TextWrapped = true
+    end
+    obj.Parent = parent
+    return obj
+end
+
+local panel = make("Frame", gui, 0, 0, 240, 256)
+panel.Position = UDim2.new(1, -250, 0.25, 0)
+panel.BackgroundColor3 = Color3.fromRGB(22, 22, 32)
 panel.Active = true
 panel.Draggable = true
-panel.Parent = gui
 
-local output = Instance.new("TextLabel")
-output.Size = UDim2.new(1, -8, 0, 140)
-output.Position = UDim2.new(0, 4, 0, 106)
+local mini = make("TextButton", gui, 0, 0, 50, 36, "3x")
+mini.Visible = false
+mini.Active = true
+mini.Draggable = true
+
+make("TextLabel", panel, 4, 4, 164, 26, "TỐC ĐỘ 3x")
+local hideButton = make("TextButton", panel, 172, 4, 30, 26, "—")
+local closeButton = make("TextButton", panel, 206, 4, 30, 26, "X")
+local mainButton = make("TextButton", panel, 4, 34, 232, 42, "BẬT 3x")
+mainButton.BackgroundColor3 = Color3.fromRGB(40, 140, 70)
+local nextButton = make("TextButton", panel, 4, 80, 114, 30, "REMOTE KHÁC")
+local againButton = make("TextButton", panel, 122, 80, 114, 30, "BẮT LẠI")
+local localButton = make("TextButton", panel, 4, 114, 114, 30, "CÁCH 2 (LOCAL)")
+local copyButton = make("TextButton", panel, 122, 114, 114, 30, "COPY LOG")
+
+local output = make("TextLabel", panel, 4, 148, 232, 104, "")
 output.BackgroundTransparency = 1
-output.TextColor3 = Color3.new(1, 1, 1)
 output.Font = Enum.Font.Code
 output.TextSize = 11
-output.TextWrapped = true
 output.TextXAlignment = Enum.TextXAlignment.Left
 output.TextYAlignment = Enum.TextYAlignment.Bottom
 output.ClipsDescendants = true
-output.Parent = panel
 
 local function log(text)
     text = tostring(text)
@@ -152,23 +177,31 @@ end
 
 local function startCapture()
     if not ensureHook() then
-        log("Executor thiếu hookmetamethod/getnamecallmethod/checkcaller.")
+        log("Executor thiếu hookmetamethod/getnamecallmethod/checkcaller. Thử CÁCH 2.")
         return
     end
     token = token + 1
     local mine = token
     S.calls = {}
     S.capturing = true
-    log("Đang bắt " .. CAPTURE_SECONDS .. "s: bấm nút tốc độ của game cho tới khi về 2x.")
-    task.delay(CAPTURE_SECONDS, function()
-        if mine == token then finishCapture() end
+    log("Bấm nút tốc độ của game cho tới khi về lại 2x.")
+    task.spawn(function()
+        for left = CAPTURE_SECONDS, 1, -1 do
+            if mine ~= token then return end
+            mainButton.Text = "BẤM NÚT 2x CỦA GAME (" .. left .. ")"
+            task.wait(1)
+        end
+        if mine == token then
+            finishCapture()
+            mainButton.Text = #candidates > 0 and "GỬI 3x" or "THỬ LẠI"
+        end
     end)
 end
 
 local function sendTarget()
     local c = candidates[index]
     if not c then
-        log("Chưa có remote. Bấm BẮT trước.")
+        log("Chưa có remote. Bấm BẮT LẠI.")
         return
     end
     if not c.remote.Parent then
@@ -270,24 +303,24 @@ local function close()
 end
 S.close = close
 
-local function button(label, column, row, action)
-    local b = Instance.new("TextButton")
-    b.Size = UDim2.new(0, 82, 0, 30)
-    b.Position = UDim2.new(0, 4 + column * 85, 0, 4 + row * 34)
-    b.BackgroundColor3 = Color3.fromRGB(60, 80, 160)
-    b.TextColor3 = Color3.new(1, 1, 1)
-    b.Font = Enum.Font.GothamBold
-    b.TextSize = 12
-    b.Text = label
-    b.Parent = panel
-    b.Activated:Connect(action)
-end
+mainButton.Activated:Connect(function()
+    if S.capturing then return end
+    if candidates[index] then sendTarget() else startCapture() end
+end)
+againButton.Activated:Connect(startCapture)
+nextButton.Activated:Connect(nextCandidate)
+localButton.Activated:Connect(toggleLocal)
+copyButton.Activated:Connect(copyLog)
+closeButton.Activated:Connect(close)
+hideButton.Activated:Connect(function()
+    mini.Position = panel.Position
+    panel.Visible = false
+    mini.Visible = true
+end)
+mini.Activated:Connect(function()
+    panel.Position = mini.Position
+    mini.Visible = false
+    panel.Visible = true
+end)
 
-button("BẮT", 0, 0, startCapture)
-button("GỬI 3x", 1, 0, sendTarget)
-button("KHÁC", 2, 0, nextCandidate)
-button("LOCAL 3x", 0, 1, toggleLocal)
-button("COPY LOG", 1, 1, copyLog)
-button("ĐÓNG", 2, 1, close)
-
-log("Sẵn sàng. PlaceId=" .. game.PlaceId)
+log("Vào raid rồi bấm BẬT 3x.")
