@@ -682,7 +682,7 @@ local function nextOrder() order += 1 return order end
 
 local titleBar = mk("Frame", { Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, LayoutOrder = nextOrder() }, frame)
 local titleLbl = mk("TextLabel", {
-	Size = UDim2.new(1, -56, 1, 0), BackgroundTransparency = 1, Text = "Auction Auto v4  (RightCtrl: ẩn/hiện)",
+	Size = UDim2.new(1, -56, 1, 0), BackgroundTransparency = 1, Text = "Auction Auto v5  (RightCtrl: ẩn/hiện)",
 	TextColor3 = C.text, Font = Enum.Font.GothamBold, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left,
 	TextTruncate = Enum.TextTruncate.AtEnd,
 }, titleBar)
@@ -803,7 +803,7 @@ local function setMinimized(v)
 	end
 	frame.Size = UDim2.fromOffset(v and 220 or 300, 0)
 	statusLbl.Size = UDim2.new(1, 0, 0, v and 44 or 72)
-	titleLbl.Text = v and "Auction Auto v4" or "Auction Auto v4  (RightCtrl: ẩn/hiện)"
+	titleLbl.Text = v and "Auction Auto v5" or "Auction Auto v5  (RightCtrl: ẩn/hiện)"
 	minBtn.Text = v and "+" or "–"
 end
 minBtn.Activated:Connect(function() setMinimized(not minimized) end)
@@ -1052,12 +1052,10 @@ startBtn.Activated:Connect(function()
 		setStatus("Đang dừng...")
 		return
 	end
-	if not picker.scanned and not CONFIG.DRY_RUN and not confirmAll then
-		confirmAll = true
-		setStatus("Chưa quét/chọn món nên sẽ bán MỌI món. Bấm BẮT ĐẦU lần nữa để xác nhận, hoặc bấm 'Quét món trong túi' để chọn.")
-		return
-	end
 	startRun()
+	if running and not picker.scanned and not CONFIG.DRY_RUN then
+		setStatus("Chưa quét/chọn món nên đang bán MỌI món. Bấm DỪNG nếu không muốn.")
+	end
 end)
 
 local conn = UIS.InputBegan:Connect(function(input, gpe)
