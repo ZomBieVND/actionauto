@@ -24,15 +24,16 @@ local CONFIG = {
 	MAX_LISTINGS = math.huge,
 	POLL_SECONDS = 2,
 	REFRESH_EVERY = nil,       -- giây; nếu nhãn YOUR AUCTIONS không tự cập nhật, đặt ví dụ 20
-	ACTION_DELAY = 0.4,
+	ACTION_DELAY = 0.3,
 	CONFIRM_TIMEOUT = 6,
 	MAX_CONSECUTIVE_FAILS = 3,
 
 	SPAM = true,               -- true: bấm Start lặp lại tới khi đăng được; false: thử một lần
-	SPAM_INTERVAL = 0.25,      -- giây giữa hai lần bấm; tăng lên nếu game bỏ qua hoặc chặn bấm quá nhanh
-	SPAM_CONFIRM = 0.8,        -- giây chờ xác nhận sau mỗi lần bấm
-	TAP_WAIT = 0.7,            -- giây chờ nút START đổi sang "TAP AGAIN" sau lần bấm đầu (không đổi = coi như bấm trượt, đổi cách bấm)
-	TAP_GAP = 0.12,            -- giây nghỉ giữa lần bấm 1 và lần bấm 2 (TAP AGAIN)
+	SPAM_INTERVAL = 0.05,      -- giây tối thiểu giữa hai lần bấm START (nhỏ = nhanh hơn; nếu bị game chặn/kick thì tăng lên)
+	POST_TAP_WAIT = 0.1,       -- giây ngóng nhãn YOUR AUCTIONS tăng sau lần bấm thứ 2 rồi quay lại spam (nhỏ = nhanh hơn)
+	TAP_WAIT = 0.4,            -- giây chờ nút START đổi sang "TAP AGAIN" sau lần bấm đầu (không đổi = bấm trượt, đổi cách bấm)
+	TAP_GAP = 0,               -- giây nghỉ giữa lần bấm 1 và lần bấm 2 (0 = bấm lần 2 ngay khi thấy TAP AGAIN)
+	LISTED_BY_TILES = false,   -- true: coi là đã đăng khi ô món biến mất >1s (chỉ bật nếu nhãn YOUR AUCTIONS không tự cập nhật)
 	CONFIRM_WORDS = { "TAP AGAIN", "TAP", "AGAIN", "CONFIRM", "SURE" }, -- chữ nhận ra nút đang chờ bấm lần 2
 	SPAM_MAX_SECONDS = math.huge, -- giới hạn thời gian spam cho mỗi món
 	LOG_NEW_TEXT = true,       -- in ra chữ mới xuất hiện sau vài lần bấm đầu (để biết game báo gì khi sàn đầy)
@@ -362,12 +363,19 @@ local function readDetail(root, container, priceLabel)
 		if ra ~= rb then return ra < rb end
 		return a.AbsolutePosition.X < b.AbsolutePosition.X
 	end)
-	local parts, name, bestSize = {}, "?", -1
-	for _, n in items do
-		parts[#parts + 1] = clean(n.Text)
-		if n.TextSize > bestSize then bestSize, name = n.TextSize, clean(n.Text) end
+	-- tên món = chữ to nhất trong số các dòng "giống tên" (bỏ ô cấp A/B, dòng chỉ số +74 ATK, 73%, +5, ...)
+	local function looksLikeName(s)
+		return #s >= 3 and not s:find("^[%+%-%d]") and not s:find("%%") and not s:find(":")
 	end
-	return table.concat(parts, " | "), name
+	local parts, name, bestSize = {}, nil, -1
+	local anyName, anySize = "?", -1
+	for _, n in items do
+		local c = clean(n.Text)
+		parts[#parts + 1] = c
+		if n.TextSize > anySize then anySize, anyName = n.TextSize, c end
+		if looksLikeName(c) and n.TextSize > bestSize then bestSize, name = n.TextSize, c end
+	end
+	return table.concat(parts, " | "), name or anyName
 end
 
 -- ---------- quyết định giá ----------
@@ -462,20 +470,25 @@ local function fillAndVerify(root, container, priceLabel, price, dur)
 end
 
 -- ---------- đăng + spam ----------
-local function listedNow(root, container, usedBefore, tilesBefore)
-	local used = readSlots(root)
-	if used and used > usedBefore then return true end
-	if container.Parent and #getTiles(container) < tilesBefore then return true end
-	return false
-end
+-- Spam nhanh: không chờ cố định, cứ mỗi khung hình đọc chữ trên nút START rồi bấm theo trạng thái:
+--   "START AT ..."  -> bấm;  "TAP AGAIN ..." -> bấm ngay lần 2;  nếu game từ chối (sàn đầy) nút quay lại START -> bấm tiếp.
+-- Chỉ báo "đã đăng" khi nhãn YOUR AUCTIONS tăng (đọc 2 lần), không còn dựa vào việc ô món biến mất.
+local SLOTS_PAT = "YOUR AUCTIONS:?%s*(%d+)%s*/%s*(%d+)"
 
-local function waitListed(root, container, usedBefore, tilesBefore, timeout)
-	local t0 = os.clock()
-	while os.clock() - t0 < (timeout or CONFIG.CONFIRM_TIMEOUT) do
-		task.wait(0.1)
-		if listedNow(root, container, usedBefore, tilesBefore) then return true end
+-- đọc YOUR AUCTIONS nhanh: nhớ sẵn nhãn, không quét lại cả cây GUI mỗi lần
+local function readSlotsFast(S)
+	local n = S.slotsNode
+	if n and n.Parent then
+		local a, b = U(n.Text):match(SLOTS_PAT)
+		if a then return tonumber(a), tonumber(b) end
 	end
-	return false
+	for _, x in textNodes(S.root) do
+		local a, b = U(x.Text):match(SLOTS_PAT)
+		if a then
+			S.slotsNode = x
+			return tonumber(a), tonumber(b)
+		end
+	end
 end
 
 local function visibleTexts()
@@ -522,119 +535,169 @@ local function findStartNode(root, priceLabel, container, known)
 	if confirmNode then return "confirm", confirmNode, nil, nil, confirmText end
 end
 
--- một lượt: (điền lại form nếu cần) -> bấm START -> chờ nút đổi sang TAP AGAIN -> bấm lần 2 -> chờ đăng xong
--- trả về "listed" | "retry" | "fail", lý do | "stop", lý do
-local function attempt(S)
+-- xác nhận đã đăng: YOUR AUCTIONS phải tăng so với trước khi bấm, và vẫn tăng sau 0.15s (tránh nhãn nhấp nháy)
+local function listedConfirmed(S)
+	local used = readSlotsFast(S)
+	if used and used > S.usedBefore then
+		task.wait(0.15)
+		used = readSlotsFast(S)
+		if used and used > S.usedBefore then return true end
+	end
+	-- dự phòng: ô món biến mất liên tục > 1s (chỉ tính là đã đăng nếu bật LISTED_BY_TILES)
+	if os.clock() - S.lastTile > 0.3 then
+		S.lastTile = os.clock()
+		local gone = S.container.Parent and #getTiles(S.container) < S.tilesBefore
+		if gone then S.tileGone = S.tileGone or os.clock() else S.tileGone = nil end
+		if S.tileGone and os.clock() - S.tileGone > 1 then
+			if CONFIG.LISTED_BY_TILES then return true end
+			if not S.hintedTiles then
+				S.hintedTiles = true
+				log("ô món biến mất nhưng YOUR AUCTIONS chưa tăng → chưa tính là đã đăng (bật 'Xác nhận bằng ô món' nếu nhãn không tự cập nhật)")
+			end
+		end
+	end
+	return false
+end
+
+local function graceWait(S, secs)
+	local t1 = os.clock()
+	while running and os.clock() - t1 < secs do
+		task.wait(0.03)
+		if listedConfirmed(S) then return true end
+	end
+	return false
+end
+
+-- một bước của vòng spam. trả về nil (tiếp tục) | "listed" | "fail", lý do | "stop", lý do
+local function step(S)
 	local root, container = S.root, S.container
-	local priceLabel = findPrefix(root, "PICK ANY STARTING PRICE")
-	if not priceLabel then
-		-- panel biến mất có thể vì đã đăng xong
-		if waitListed(root, container, S.usedBefore, S.tilesBefore, 1.5) then return "listed" end
+	if listedConfirmed(S) then return "listed" end
+
+	if not (S.priceLabel.Parent and isShown(S.priceLabel)) then
+		local pl = findPrefix(root, "PICK ANY STARTING PRICE")
+		if pl then
+			S.priceLabel, S.known = pl, nil
+			return nil
+		end
+		-- panel biến mất có thể vì đã đăng xong: chờ nhãn cập nhật
+		if graceWait(S, 1.5) then return "listed" end
 		return "fail", "panel chi tiết đã biến mất"
 	end
 
-	local state, node, p, d, txt = findStartNode(root, priceLabel, container, S.known)
+	local state, node, p, d, txt = findStartNode(root, S.priceLabel, container, S.known)
 	if not state then
 		S.missing += 1
-		if S.missing > 15 then return "fail", "không thấy nút START / TAP AGAIN" end
-		task.wait(0.15)
-		return "retry"
+		if S.missing > 60 then return "fail", "không thấy nút START / TAP AGAIN" end
+		task.wait(0.05)
+		return nil
 	end
 	S.missing = 0
+	local now = os.clock()
+	local forced = (CONFIG.CLICK_MODE ~= "auto") and CONFIG.CLICK_MODE or startMethod
 
 	if state == "start" then
 		S.known = node
-		-- game có thể reset form sau mỗi lần bị từ chối: kiểm tra lại trước khi bấm
+		if S.pending then
+			-- đã bấm START mà nút chưa đổi sang TAP AGAIN: chờ thêm tới TAP_WAIT rồi coi là bấm trượt
+			if now - S.pendingAt < CONFIG.TAP_WAIT then return nil end
+			S.pending = false
+			if CONFIG.CLICK_MODE == "auto" then
+				if startMethod == S.lastMethod then startMethod = nil end
+				S.mIdx += 1
+				S.switched = true
+				forced = startMethod
+			end
+		end
+		if now - S.lastTap < CONFIG.SPAM_INTERVAL then return nil end
+
+		-- game có thể reset form sau mỗi lần bị từ chối: kiểm tra lại giá/thời gian trước khi bấm
 		local formOk = d == U(S.dur)
 			and (S.price == "MIN" or (p and math.abs(p - S.price) <= math.max(0.5, S.price * 0.01)))
 		if not formOk then
-			local ok, info = fillAndVerify(root, container, priceLabel, S.price, S.dur)
+			local ok, info = fillAndVerify(root, container, S.priceLabel, S.price, S.dur)
 			if not ok then return "fail", "điền lại form thất bại: " .. tostring(info) end
-			state, node = findStartNode(root, priceLabel, container, S.known)
-			if state ~= "start" then return "retry" end
-			S.known = node
+			S.known = nil
+			return nil
 		end
-		local gems, fee = readGems(root), readFee(root)
-		if gems and fee and gems < fee then return "stop", "không đủ gem trả phí đăng" end
+		if not CONFIG.SPAM and S.taps >= 1 then
+			if graceWait(S, CONFIG.CONFIRM_TIMEOUT) then return "listed" end
+			return "fail", "chưa đăng được sau 1 lần thử (Spam đang tắt)"
+		end
+		if S.taps % 25 == 24 then
+			local gems, fee = readGems(root), readFee(root)
+			if gems and fee and gems < fee then return "stop", "không đủ gem trả phí đăng" end
+		end
+
+		local target = clickableOf(node, root)
+		local methods = clickMethodsFor(target)
+		local method = forced or methods[(S.mIdx - 1) % #methods + 1]
+		if S.taps == 0 then
+			log(("bấm Start: %s, cách bấm: %s"):format(target.ClassName, method))
+			if CONFIG.LOG_NEW_TEXT then S.before = visibleTexts() end
+		elseif S.switched then
+			S.switched = false
+			log("bấm Start chưa có phản hồi, đổi cách bấm →", method)
+		end
+		S.taps += 1
+		S.lastMethod = method
+		click(target, method)
+		S.lastTap = os.clock()
+		S.pending, S.pendingAt = true, S.lastTap
+		if S.taps % 20 == 0 then log(("đang spam '%s': %d lần"):format(S.name, S.taps)) end
+		return nil
 	end
 
+	-- state == "confirm" ("TAP AGAIN"): bấm lần 2 ngay
 	local target = clickableOf(node, root)
 	local methods = clickMethodsFor(target)
-	local forced = (CONFIG.CLICK_MODE ~= "auto") and CONFIG.CLICK_MODE or startMethod
-	local method = forced or methods[(S.mIdx - 1) % #methods + 1]
-	S.attempts += 1
-	if S.attempts == 1 then log(("bấm Start: %s, cách bấm: %s"):format(target.ClassName, method)) end
-
-	if state == "start" then
-		click(target, method)
-		-- chờ nút đổi sang TAP AGAIN (hoặc đăng luôn nếu game không cần xác nhận)
-		local t1, armed = os.clock(), false
-		while os.clock() - t1 < CONFIG.TAP_WAIT do
-			task.wait(0.05)
-			if listedNow(root, container, S.usedBefore, S.tilesBefore) then return "listed" end
-			local st, nd, _, _, t = findStartNode(root, priceLabel, container, S.known)
-			if st == "confirm" then node, txt, armed = nd, t, true break end
+	local method = (S.pending and S.lastMethod) or forced or methods[(S.mIdx - 1) % #methods + 1]
+	if S.pending then
+		S.pending = false
+		if CONFIG.CLICK_MODE == "auto" then startMethod = S.lastMethod end -- cách này bấm được, nhớ lại
+		if not S.loggedConfirm then
+			S.loggedConfirm = true
+			log("nút START đổi thành:", txt or "?", "→ bấm lần 2")
 		end
-		if not armed then
-			-- nút không phản hồi: đổi cách bấm khác
-			if not forced then
-				if startMethod == method then startMethod = nil end
-				S.mIdx += 1
-				log("bấm Start chưa có phản hồi, đổi cách bấm →", methods[(S.mIdx - 1) % #methods + 1])
+	end
+	if now - S.lastTap < CONFIG.TAP_GAP then return nil end
+	click(target, method)
+	S.lastTap = os.clock()
+	S.confirmTaps += 1
+
+	-- ngắn thôi: chỉ đủ để nhận ra nhãn tăng, rồi quay lại spam
+	if graceWait(S, CONFIG.POST_TAP_WAIT) then return "listed" end
+	if S.before and S.confirmTaps <= 3 then
+		for t in visibleTexts() do
+			if not S.before[t] and not loggedMsgs[t] then
+				loggedMsgs[t] = true
+				log("chữ mới sau khi bấm Start:", t)
 			end
-			return "retry"
 		end
-		task.wait(CONFIG.TAP_GAP)
 	end
-
-	-- nút đang ở trạng thái xác nhận: bấm lần 2
-	if not S.loggedConfirm then
-		S.loggedConfirm = true
-		log("nút START đổi thành:", txt or "?", "→ bấm lần 2")
-	end
-	local st2, nd2 = findStartNode(root, priceLabel, container, S.known)
-	if st2 == "confirm" then
-		click(clickableOf(nd2, root), method)
-	elseif st2 == "start" then
-		return "retry" -- hết hạn xác nhận, nút đã quay về START
-	end
-	if not forced then startMethod = method end
-	local confirmWait = CONFIG.SPAM and CONFIG.SPAM_CONFIRM or CONFIG.CONFIRM_TIMEOUT
-	if waitListed(root, container, S.usedBefore, S.tilesBefore, confirmWait) then return "listed" end
-	return "retry"
+	return nil
 end
 
 local function spamList(root, container, name, price, dur, usedBefore, tilesBefore)
+	local priceLabel = findPrefix(root, "PICK ANY STARTING PRICE")
+	if not priceLabel then return "fail", "panel chi tiết đã biến mất" end
+	local gems, fee = readGems(root), readFee(root)
+	if gems and fee and gems < fee then return "stop", "không đủ gem trả phí đăng" end
+
 	local S = {
-		root = root, container = container, price = price, dur = dur,
+		root = root, container = container, priceLabel = priceLabel, name = name, price = price, dur = dur,
 		usedBefore = usedBefore, tilesBefore = tilesBefore,
-		attempts = 0, mIdx = 1, missing = 0,
+		taps = 0, confirmTaps = 0, mIdx = 1, missing = 0, lastTap = 0, lastTile = 0,
 	}
-	local t0, spins = os.clock(), 0
-	local maxAttempts = CONFIG.SPAM and math.huge or 1
-	while running and S.attempts < maxAttempts and os.clock() - t0 < CONFIG.SPAM_MAX_SECONDS do
+	local t0 = os.clock()
+	while running and os.clock() - t0 < CONFIG.SPAM_MAX_SECONDS do
 		if not root.Parent or not isShown(root) then return "fail", "cửa sổ Auction House đã đóng" end
-		spins += 1
-		if spins > 300 and S.attempts == 0 then return "fail", "không bấm được nút START" end
-
-		local before = (CONFIG.LOG_NEW_TEXT and S.attempts < 5) and visibleTexts() or nil
-		local res, info = attempt(S)
-		if res == "listed" then return "listed", S.attempts end
-		if res == "fail" or res == "stop" then return res, info end
-
-		if before then
-			for t in visibleTexts() do
-				if not before[t] and not loggedMsgs[t] then
-					loggedMsgs[t] = true
-					log("chữ mới sau khi bấm Start:", t)
-				end
-			end
-		end
-		if S.attempts > 0 and S.attempts % 20 == 0 then log(("đang spam '%s': %d lần"):format(name, S.attempts)) end
-		task.wait(CONFIG.SPAM_INTERVAL)
+		local res, info = step(S)
+		if res == "listed" then return "listed", S.taps end
+		if res then return res, info end
+		task.wait() -- 1 khung hình
 	end
 	if not running then return "stop", "đã dừng" end
-	return "fail", name .. ": chưa đăng được sau " .. S.attempts .. " lần bấm"
+	return "fail", name .. ": chưa đăng được sau " .. S.taps .. " lần bấm"
 end
 
 -- ---------- một lượt đăng ----------
@@ -668,7 +731,8 @@ local function pass(root)
 					skipped[sig] = true
 					log(("DRY_RUN: sẽ đăng '%s' giá %s trong %s | %s"):format(name, tostring(info), dur, detail))
 				else
-					local usedBefore = readSlots(root) or 0
+					local usedBefore = readSlots(root)
+					if not usedBefore then return "fail", "không đọc được nhãn YOUR AUCTIONS" end
 					local tilesBefore = #getTiles(container)
 					local res, info2 = spamList(root, container, name, info, dur, usedBefore, tilesBefore)
 					if res == "listed" then
@@ -934,6 +998,25 @@ modeBtn.Activated:Connect(function()
 	paintMode()
 end)
 paintMode()
+
+-- tốc độ spam: { tên, khoảng cách giữa hai lần bấm START, thời gian ngóng sau lần bấm 2 }
+local SPEEDS = { { "Siêu nhanh", 0.02, 0.05 }, { "Nhanh", 0.05, 0.1 }, { "Vừa", 0.12, 0.2 }, { "Chậm", 0.3, 0.4 } }
+local speedIdx = 2
+for i, s in SPEEDS do
+	if math.abs(s[2] - CONFIG.SPAM_INTERVAL) < 1e-6 then speedIdx = i end
+end
+local speedBtn = button("", C.blue)
+local function paintSpeed()
+	local s = SPEEDS[speedIdx]
+	CONFIG.SPAM_INTERVAL, CONFIG.POST_TAP_WAIT = s[2], s[3]
+	speedBtn.Text = ("Tốc độ spam: %s  (chạm để đổi)"):format(s[1])
+end
+speedBtn.Activated:Connect(function()
+	speedIdx = speedIdx % #SPEEDS + 1
+	paintSpeed()
+end)
+paintSpeed()
+toggle("Xác nhận bằng ô món (dự phòng)", "LISTED_BY_TILES")
 
 local dumpBtn = button("In cây GUI ra console (debug)", C.field)
 
