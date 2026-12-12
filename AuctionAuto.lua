@@ -1,6 +1,6 @@
 -- AuctionAuto.lua  (Luau, chạy trong executor có getgenv; firesignal là tùy chọn)
 -- Quét tab SELL của Auction House, điền giá + thời gian, bấm START, spam tới khi đăng được.
--- Có menu (GUI) điều khiển: RightCtrl ẩn/hiện, phím End để dừng.
+-- Có menu (GUI): quét túi, tick món muốn bán, đặt giá. RightCtrl ẩn/hiện, phím End để dừng.
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
 local GuiService = game:GetService("GuiService")
@@ -10,7 +10,7 @@ local env = (getgenv and getgenv()) or _G
 if env.AuctionAuto then pcall(env.AuctionAuto.stop) end
 
 local CONFIG = {
-	DRY_RUN = true,            -- true: không bấm Start, chỉ in ra việc sẽ làm (một lượt rồi dừng)
+	DRY_RUN = false,            -- true: không bấm Start, chỉ in ra việc sẽ làm (một lượt rồi dừng)
 	DUMP_ONLY = false,         -- true: in cây GUI của cửa sổ Auction House rồi thoát
 
 	START_PRICE = 1,           -- số, hoặc "MIN" để bấm nút MIN
@@ -33,7 +33,7 @@ local CONFIG = {
 	SPAM_MAX_SECONDS = math.huge, -- giới hạn thời gian spam cho mỗi món
 	LOG_NEW_TEXT = true,       -- in ra chữ mới xuất hiện sau vài lần bấm đầu (để biết game báo gì khi sàn đầy)
 
-	CLICK_MODE = "auto",       -- "auto" | "signal" | "mouse"
+	CLICK_MODE = "auto",       -- "auto" (tự thử lần lượt) | "signal" | "conn" | "mouse" | "mouse_raw"
 	MOUSE_OFFSET = Vector2.new(0, 0), -- chỉnh nếu click chuột lệch (inset thanh trên)
 	STOP_KEY = Enum.KeyCode.End,
 	AUTO_START = false,        -- true: tự chạy ngay khi nạp script (không cần bấm nút trên menu)
@@ -47,6 +47,8 @@ local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
 local running = false
 local skipped = {}
+local picker = { scanned = false, list = {}, byName = {} } -- danh sách món người dùng chọn trên menu
+local startMethod = nil -- cách bấm START đã chạy được (nhớ lại)
 
 local setStatus = function() end -- được gán lại khi menu tạo xong
 local function joinArgs(...)
@@ -137,27 +139,66 @@ local function clickableOf(obj, root)
 	return obj
 end
 
-local function mouseClick(gui)
+local function mouseClick(gui, withInset)
 	local p, s = gui.AbsolutePosition, gui.AbsoluteSize
 	local x, y = p.X + s.X / 2, p.Y + s.Y / 2
-	local sg = gui:FindFirstAncestorOfClass("ScreenGui")
-	local inset = Vector2.zero
-	if not (sg and sg.IgnoreGuiInset) then inset = GuiService:GetGuiInset() end
-	x += inset.X + CONFIG.MOUSE_OFFSET.X
-	y += inset.Y + CONFIG.MOUSE_OFFSET.Y
+	if withInset then
+		local sg = gui:FindFirstAncestorOfClass("ScreenGui")
+		local inset = Vector2.zero
+		if not (sg and sg.IgnoreGuiInset) then inset = GuiService:GetGuiInset() end
+		x += inset.X
+		y += inset.Y
+	end
+	x += CONFIG.MOUSE_OFFSET.X
+	y += CONFIG.MOUSE_OFFSET.Y
 	VIM:SendMouseButtonEvent(x, y, 0, true, game, 0)
 	task.wait(0.05)
 	VIM:SendMouseButtonEvent(x, y, 0, false, game, 0)
 end
 
-local function click(gui)
-	if CONFIG.CLICK_MODE ~= "mouse" and gui:IsA("GuiButton") and firesignal then
-		for _, n in { "MouseButton1Down", "MouseButton1Up", "MouseButton1Click", "Activated" } do
-			pcall(firesignal, gui[n])
+local BUTTON_EVENTS = { "MouseButton1Down", "MouseButton1Up", "MouseButton1Click", "Activated" }
+
+-- signal: firesignal | conn: gọi trực tiếp các hàm đã nối vào nút | mouse: chuột ảo (có bù thanh trên) | mouse_raw: chuột ảo không bù
+local function clickWith(method, gui)
+	if method == "mouse" then mouseClick(gui, true) return true end
+	if method == "mouse_raw" then mouseClick(gui, false) return true end
+	if not gui:IsA("GuiButton") then return false end
+	local fired = false
+	if method == "signal" and firesignal then
+		for _, n in BUTTON_EVENTS do
+			if pcall(firesignal, gui[n]) then fired = true end
 		end
-	else
-		mouseClick(gui)
+	elseif method == "conn" and getconnections then
+		for _, n in BUTTON_EVENTS do
+			local okC, list = pcall(getconnections, gui[n])
+			if okC and type(list) == "table" then
+				for _, c in list do
+					if pcall(function() c:Fire() end) then fired = true end
+				end
+			end
+		end
 	end
+	return fired
+end
+
+local function clickMethodsFor(gui)
+	local m = {}
+	if gui:IsA("GuiButton") then
+		if firesignal then m[#m + 1] = "signal" end
+		if getconnections then m[#m + 1] = "conn" end
+	end
+	m[#m + 1] = "mouse"
+	m[#m + 1] = "mouse_raw"
+	return m
+end
+
+local function click(gui, method)
+	if not method and CONFIG.CLICK_MODE ~= "auto" then method = CONFIG.CLICK_MODE end
+	if method then
+		if not clickWith(method, gui) then mouseClick(gui, true) end
+		return
+	end
+	clickWith(clickMethodsFor(gui)[1], gui)
 end
 
 local function tileButton(tile)
@@ -245,15 +286,18 @@ local function readSlots(root)
 	end
 end
 
-local function toNumber(s)
-	if not s then return nil end
-	return tonumber((s:gsub(",", "")))
+local function parseAbbrev(tok)
+	tok = tok:gsub(",", "")
+	local num, suf = tok:match("^([%d%.]+)([KMBT]?)$")
+	local v = num and tonumber(num)
+	if not v then return nil end
+	return v * (({ K = 1e3, M = 1e6, B = 1e9, T = 1e12 })[suf] or 1)
 end
 
 local function readGems(root)
 	for _, n in textNodes(root) do
-		local g = U(n.Text):match("YOUR GEMS:?%s*([%d,]+)")
-		if g then return toNumber(g) end
+		local g = U(n.Text):match("YOUR GEMS:?%s*([%d,%.]+%a?)")
+		if g then return parseAbbrev(g) end
 	end
 end
 
@@ -262,18 +306,10 @@ local function readFee(root)
 		local t = U(n.Text)
 		if t:find("LISTING FEE", 1, true) then
 			local last
-			for num in t:gmatch("[%d,]+") do last = num end
-			return toNumber(last)
+			for num in t:gmatch("%d[%d,%.]*%a?") do last = num end
+			return last and parseAbbrev(last) or nil
 		end
 	end
-end
-
-local function parseAbbrev(tok)
-	tok = tok:gsub(",", "")
-	local num, suf = tok:match("^([%d%.]+)([KMBT]?)$")
-	local v = num and tonumber(num)
-	if not v then return nil end
-	return v * (({ K = 1e3, M = 1e6, B = 1e9, T = 1e12 })[suf] or 1)
 end
 
 local function readStart(root)
@@ -319,14 +355,20 @@ local function matchesAny(hay, list)
 	return false
 end
 
-local function decide(detail)
+local function decide(detail, name)
+	local price, dur = CONFIG.START_PRICE, CONFIG.DURATION
+	if picker.scanned then
+		local e = picker.byName[U(name or "")]
+		if not e or not e.selected then return nil end
+		if e.price ~= nil then price = e.price end
+	end
 	if #CONFIG.ONLY_IF_CONTAINS > 0 and not matchesAny(detail, CONFIG.ONLY_IF_CONTAINS) then return nil end
 	if matchesAny(detail, CONFIG.SKIP_IF_CONTAINS) then return nil end
 	if CONFIG.PRICE_RULES then
 		local p, d = CONFIG.PRICE_RULES(detail)
 		return p, d or CONFIG.DURATION
 	end
-	return CONFIG.START_PRICE, CONFIG.DURATION
+	return price, dur
 end
 
 -- ---------- điền form ----------
@@ -419,7 +461,7 @@ end
 local loggedMsgs = {}
 
 local function spamList(root, container, name, price, dur, usedBefore, tilesBefore)
-	local t0, attempts = os.clock(), 0
+	local t0, attempts, mIdx = os.clock(), 0, 1
 	local maxAttempts = CONFIG.SPAM and math.huge or 1
 	local confirm = CONFIG.SPAM and CONFIG.SPAM_CONFIRM or CONFIG.CONFIRM_TIMEOUT
 	while running and attempts < maxAttempts and os.clock() - t0 < CONFIG.SPAM_MAX_SECONDS do
@@ -442,11 +484,22 @@ local function spamList(root, container, name, price, dur, usedBefore, tilesBefo
 		if gems and fee and gems < fee then return "stop", "không đủ gem trả phí đăng" end
 
 		local before = (CONFIG.LOG_NEW_TEXT and attempts < 5) and visibleTexts() or nil
-		click(clickableOf(node, root))
+		if startMethod and CONFIG.CLICK_MODE == "auto" and attempts >= 6 then startMethod = nil end
+		local target = clickableOf(node, root)
+		local methods = clickMethodsFor(target)
+		local forced = (CONFIG.CLICK_MODE ~= "auto") and CONFIG.CLICK_MODE or startMethod
+		local method = forced or methods[(mIdx - 1) % #methods + 1]
+		if attempts == 0 then log(("bấm Start: %s, cách bấm: %s"):format(target.ClassName, method)) end
+		click(target, method)
 		attempts += 1
 
 		if waitListed(root, container, usedBefore, tilesBefore, confirm) then
+			if not forced then startMethod = method end
 			return "listed", attempts
+		end
+		if not forced and attempts % 3 == 0 then
+			mIdx += 1
+			log("chưa đăng được, đổi cách bấm →", methods[(mIdx - 1) % #methods + 1])
 		end
 		if before then
 			for t in visibleTexts() do
@@ -483,7 +536,7 @@ local function pass(root)
 			if not priceLabel then return "fail", "panel chi tiết không hiện sau khi bấm ô #" .. i end
 
 			local detail, name = readDetail(root, container, priceLabel)
-			local price, dur = decide(detail)
+			local price, dur = decide(detail, name)
 			if price == nil then
 				skipped[sig] = true
 				log("bỏ qua:", name)
@@ -603,10 +656,9 @@ end
 
 local DURATIONS = { "15M", "30M", "1H", "2H" }
 local C = {
-	bg = Color3.fromRGB(28, 28, 34), field = Color3.fromRGB(45, 45, 54),
+	bg = Color3.fromRGB(28, 28, 34), field = Color3.fromRGB(45, 45, 54), check = Color3.fromRGB(75, 75, 88),
 	text = Color3.fromRGB(235, 235, 240), dim = Color3.fromRGB(150, 150, 160),
-	blue = Color3.fromRGB(60, 100, 190), green = Color3.fromRGB(40, 140, 80),
-	red = Color3.fromRGB(170, 60, 60),
+	blue = Color3.fromRGB(60, 100, 190), green = Color3.fromRGB(40, 140, 80), red = Color3.fromRGB(170, 60, 60),
 }
 
 local parentGui = guiParent()
@@ -618,8 +670,8 @@ pcall(function() if syn and syn.protect_gui then syn.protect_gui(gui) end end)
 gui.Parent = parentGui
 
 local frame = mk("Frame", {
-	Size = UDim2.fromOffset(260, 0), AutomaticSize = Enum.AutomaticSize.Y,
-	Position = UDim2.fromOffset(20, 80), BackgroundColor3 = C.bg, BorderSizePixel = 0,
+	Size = UDim2.fromOffset(300, 0), AutomaticSize = Enum.AutomaticSize.Y,
+	Position = UDim2.fromOffset(20, 60), BackgroundColor3 = C.bg, BorderSizePixel = 0,
 }, gui)
 mk("UICorner", { CornerRadius = UDim.new(0, 8) }, frame)
 mk("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8) }, frame)
@@ -679,7 +731,7 @@ local function toggle(name, key)
 	paint()
 end
 
-label("Giá khởi điểm (số, 1.5K, hoặc MIN)")
+label("Giá khởi điểm chung (số, 1.5K, hoặc MIN)")
 local priceBox = box(tostring(CONFIG.START_PRICE), "vd: 100")
 
 local durIdx = table.find(DURATIONS, CONFIG.DURATION) or 1
@@ -689,26 +741,45 @@ durBtn.Activated:Connect(function()
 	durBtn.Text = "Thời gian: " .. DURATIONS[durIdx] .. "  (bấm để đổi)"
 end)
 
-label("Chỉ đăng món chứa (cách nhau dấu phẩy)")
-local onlyBox = box(table.concat(CONFIG.ONLY_IF_CONTAINS, ", "), "trống = đăng mọi món")
-label("Bỏ qua món chứa (cách nhau dấu phẩy)")
-local skipBox = box(table.concat(CONFIG.SKIP_IF_CONTAINS, ", "), "vd: KEY, TOKEN")
+-- ----- chọn món -----
+local pickLabel = label("")
+local scanBtn = button("Quét món trong túi", C.blue)
+
+local row3 = mk("Frame", { Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, LayoutOrder = nextOrder() }, frame)
+local function smallBtn(text, idx)
+	local b = mk("TextButton", {
+		Size = UDim2.new(1 / 3, -4, 1, 0), Position = UDim2.new((idx - 1) / 3, (idx - 1) * 2, 0, 0),
+		BackgroundColor3 = C.field, Text = text, TextColor3 = C.text, Font = Enum.Font.Gotham, TextSize = 11, BorderSizePixel = 0,
+	}, row3)
+	mk("UICorner", { CornerRadius = UDim.new(0, 5) }, b)
+	return b
+end
+local allBtn, noneBtn, clearBtn = smallBtn("Chọn hết", 1), smallBtn("Bỏ chọn hết", 2), smallBtn("Xoá danh sách", 3)
+
+local listFrame = mk("ScrollingFrame", {
+	Size = UDim2.new(1, 0, 0, 170), BackgroundColor3 = C.field, BorderSizePixel = 0, ScrollBarThickness = 4,
+	CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y, LayoutOrder = nextOrder(),
+}, frame)
+mk("UICorner", { CornerRadius = UDim.new(0, 5) }, listFrame)
+mk("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, listFrame)
+mk("UIPadding", { PaddingLeft = UDim.new(0, 4), PaddingTop = UDim.new(0, 4), PaddingRight = UDim.new(0, 4) }, listFrame)
 
 toggle("Chạy thử (không bấm Start)", "DRY_RUN")
 toggle("Spam nút Start", "SPAM")
 
 local startBtn = button("▶ BẮT ĐẦU", C.green)
+local dumpBtn = button("In cây GUI ra console (để debug)", C.field)
 local statusLbl = mk("TextLabel", {
-	Size = UDim2.new(1, 0, 0, 64), BackgroundColor3 = C.field, TextColor3 = C.text, Font = Enum.Font.Gotham,
+	Size = UDim2.new(1, 0, 0, 72), BackgroundColor3 = C.field, TextColor3 = C.text, Font = Enum.Font.Gotham,
 	TextSize = 11, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
-	Text = "Mở Auction House ở tab SELL, chỉnh thông số rồi bấm BẮT ĐẦU. Phím End để dừng.",
+	Text = "Mở Auction House ở tab SELL, bấm 'Quét món trong túi', tick món muốn bán rồi bấm BẮT ĐẦU. Phím End để dừng.",
 	BorderSizePixel = 0, LayoutOrder = nextOrder(),
 }, frame)
 mk("UICorner", { CornerRadius = UDim.new(0, 5) }, statusLbl)
 mk("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6), PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 4) }, statusLbl)
 
 setStatus = function(msg)
-	if statusLbl and statusLbl.Parent then statusLbl.Text = string.sub(msg, 1, 220) end
+	if statusLbl and statusLbl.Parent then statusLbl.Text = string.sub(msg, 1, 240) end
 end
 
 -- kéo menu bằng thanh tiêu đề
@@ -728,16 +799,160 @@ local dragConn = UIS.InputChanged:Connect(function(i)
 	end
 end)
 
--- ---------- điều khiển ----------
-local function splitList(s)
-	local t = {}
-	for w in tostring(s):gmatch("[^,]+") do
-		local v = (w:gsub("^%s+", ""):gsub("%s+$", ""))
-		if v ~= "" then t[#t + 1] = v end
+-- ---------- danh sách món ----------
+local function countSelected()
+	local n = 0
+	for _, e in picker.list do
+		if e.selected then n += 1 end
 	end
-	return t
+	return n
 end
 
+local function updatePickLabel()
+	if picker.scanned then
+		pickLabel.Text = ("Món muốn bán: chọn %d/%d loại  (ô bên phải = giá riêng)"):format(countSelected(), #picker.list)
+	else
+		pickLabel.Text = "Món muốn bán: chưa quét (không quét = bán MỌI món)"
+	end
+end
+
+local function rebuildList()
+	for _, c in listFrame:GetChildren() do
+		if c:IsA("Frame") then c:Destroy() end
+	end
+	for i, e in picker.list do
+		local row = mk("Frame", { Size = UDim2.new(1, -8, 0, 26), BackgroundTransparency = 1, LayoutOrder = i }, listFrame)
+		local chk = mk("TextButton", {
+			Size = UDim2.fromOffset(24, 24), Position = UDim2.fromOffset(0, 1), Text = "", TextColor3 = C.text,
+			Font = Enum.Font.GothamBold, TextSize = 13, BorderSizePixel = 0, BackgroundColor3 = C.check,
+		}, row)
+		mk("UICorner", { CornerRadius = UDim.new(0, 4) }, chk)
+		local function paint()
+			chk.Text = e.selected and "✓" or ""
+			chk.BackgroundColor3 = e.selected and C.green or C.check
+		end
+		paint()
+		chk.Activated:Connect(function()
+			e.selected = not e.selected
+			paint()
+			updatePickLabel()
+		end)
+		mk("TextLabel", {
+			Size = UDim2.new(1, -92, 1, 0), Position = UDim2.fromOffset(28, 0), BackgroundTransparency = 1,
+			Text = ("%s  x%d"):format(e.name, e.count), TextColor3 = C.text, Font = Enum.Font.Gotham, TextSize = 11,
+			TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+		}, row)
+		local pb = mk("TextBox", {
+			Size = UDim2.fromOffset(58, 22), Position = UDim2.new(1, -58, 0, 2), BackgroundColor3 = C.check,
+			Text = e.priceText or "", PlaceholderText = "giá", PlaceholderColor3 = C.dim, TextColor3 = C.text,
+			Font = Enum.Font.Gotham, TextSize = 11, ClearTextOnFocus = false, BorderSizePixel = 0,
+		}, row)
+		mk("UICorner", { CornerRadius = UDim.new(0, 4) }, pb)
+		e.priceBox = pb
+		pb.FocusLost:Connect(function() e.priceText = pb.Text end)
+	end
+	updatePickLabel()
+end
+
+allBtn.Activated:Connect(function()
+	for _, e in picker.list do e.selected = true end
+	rebuildList()
+end)
+noneBtn.Activated:Connect(function()
+	for _, e in picker.list do e.selected = false end
+	rebuildList()
+end)
+clearBtn.Activated:Connect(function()
+	picker.scanned, picker.list, picker.byName = false, {}, {}
+	rebuildList()
+	setStatus("Đã xoá danh sách: script sẽ bán MỌI món (nếu bạn xác nhận khi bấm BẮT ĐẦU).")
+end)
+
+local scanning, active, confirmAll = false, false, false
+
+local function scanItems()
+	if scanning then
+		scanning = false
+		setStatus("Đang dừng quét...")
+		return
+	end
+	if active then setStatus("Đang chạy; hãy dừng trước khi quét.") return end
+	local root = findRoot()
+	if not root then setStatus("Không thấy cửa sổ Auction House. Mở nó ở tab SELL rồi quét lại.") return end
+	local container = findTileContainer(root)
+	if not container then
+		local sell = findExact(root, "SELL")
+		if sell then click(clickableOf(sell, root)) task.wait(CONFIG.ACTION_DELAY * 2) end
+		container = findTileContainer(root)
+	end
+	if not container then
+		setStatus("Không tìm thấy lưới món. Mở tab SELL; nếu vẫn lỗi, bấm 'In cây GUI' rồi gửi console cho mình.")
+		return
+	end
+	scanning = true
+	confirmAll = false
+	scanBtn.Text = "Dừng quét"
+	task.spawn(function()
+		local total = 0
+		local ok, err = pcall(function()
+			local tiles = getTiles(container)
+			total = #tiles
+			local groups, orderList = {}, {}
+			for i, tile in tiles do
+				if not scanning then break end
+				setStatus(("Đang quét món %d/%d..."):format(i, #tiles))
+				scrollIntoView(container, tile)
+				click(tileButton(tile))
+				task.wait(CONFIG.ACTION_DELAY)
+				local priceLabel = findPrefix(root, "PICK ANY STARTING PRICE")
+				if priceLabel then
+					local _, name = readDetail(root, container, priceLabel)
+					local key = U(name)
+					local g = groups[key]
+					if not g then
+						g = { name = name, key = key, count = 0 }
+						groups[key] = g
+						orderList[#orderList + 1] = g
+					end
+					g.count += 1
+				end
+			end
+			local newList, newBy = {}, {}
+			for _, g in orderList do
+				local old = picker.byName[g.key]
+				local e = {
+					name = g.name, key = g.key, count = g.count,
+					selected = old and old.selected or false, priceText = old and old.priceText or "",
+				}
+				newList[#newList + 1] = e
+				newBy[g.key] = e
+			end
+			picker.list, picker.byName, picker.scanned = newList, newBy, #newList > 0
+			if container:IsA("ScrollingFrame") then container.CanvasPosition = Vector2.zero end
+		end)
+		scanning = false
+		scanBtn.Text = "Quét món trong túi"
+		rebuildList()
+		if ok then
+			setStatus(("Quét xong: %d loại món (%d ô). Tick món muốn bán rồi bấm BẮT ĐẦU."):format(#picker.list, total))
+		else
+			warn("lỗi khi quét:", err)
+		end
+	end)
+end
+scanBtn.Activated:Connect(scanItems)
+
+dumpBtn.Activated:Connect(function()
+	local root = findRoot()
+	if root then
+		dump(root)
+		setStatus("Đã in cây GUI ra console (F9 / dev console).")
+	else
+		setStatus("Không thấy cửa sổ Auction House để in.")
+	end
+end)
+
+-- ---------- điều khiển ----------
 local function applyConfig()
 	local txt = (priceBox.Text:upper():gsub("%s", ""))
 	if txt == "MIN" then
@@ -745,18 +960,36 @@ local function applyConfig()
 	else
 		local v = parseAbbrev(txt)
 		if not v or v <= 0 then
-			setStatus("Giá không hợp lệ: nhập số (vd 100, 1.5K) hoặc MIN")
+			setStatus("Giá chung không hợp lệ: nhập số (vd 100, 1.5K) hoặc MIN")
 			return false
 		end
 		CONFIG.START_PRICE = v
 	end
 	CONFIG.DURATION = DURATIONS[durIdx]
-	CONFIG.ONLY_IF_CONTAINS = splitList(onlyBox.Text)
-	CONFIG.SKIP_IF_CONTAINS = splitList(skipBox.Text)
+
+	for _, e in picker.list do
+		if e.priceBox and e.priceBox.Parent then e.priceText = e.priceBox.Text end
+		local t = (tostring(e.priceText or ""):upper():gsub("%s", ""))
+		if t == "" then
+			e.price = nil
+		elseif t == "MIN" then
+			e.price = "MIN"
+		else
+			local v = parseAbbrev(t)
+			if not v or v <= 0 then
+				setStatus(("Giá riêng của '%s' không hợp lệ"):format(e.name))
+				return false
+			end
+			e.price = v
+		end
+	end
+	if picker.scanned and countSelected() == 0 then
+		setStatus("Chưa tick món nào. Tick ít nhất một món trong danh sách.")
+		return false
+	end
 	return true
 end
 
-local active = false
 local function paintStart()
 	if active then
 		startBtn.Text = "■ DỪNG"
@@ -768,10 +1001,11 @@ local function paintStart()
 end
 
 local function startRun()
-	if active then return end
+	if active or scanning then return end
 	if not applyConfig() then return end
 	active = true
 	running = true
+	confirmAll = false
 	skipped = {}
 	paintStart()
 	task.spawn(function()
@@ -787,15 +1021,21 @@ startBtn.Activated:Connect(function()
 	if active then
 		running = false
 		setStatus("Đang dừng...")
-	else
-		startRun()
+		return
 	end
+	if not picker.scanned and not CONFIG.DRY_RUN and not confirmAll then
+		confirmAll = true
+		setStatus("Chưa quét/chọn món nên sẽ bán MỌI món. Bấm BẮT ĐẦU lần nữa để xác nhận, hoặc bấm 'Quét món trong túi' để chọn.")
+		return
+	end
+	startRun()
 end)
 
 local conn = UIS.InputBegan:Connect(function(input, gpe)
 	if gpe then return end
 	if input.KeyCode == CONFIG.STOP_KEY then
 		running = false
+		scanning = false
 	elseif input.KeyCode == Enum.KeyCode.RightControl then
 		frame.Visible = not frame.Visible
 	end
@@ -803,13 +1043,15 @@ end)
 
 local function shutdown()
 	running = false
+	scanning = false
 	pcall(function() conn:Disconnect() end)
 	pcall(function() dragConn:Disconnect() end)
 	pcall(function() gui:Destroy() end)
 end
 closeBtn.Activated:Connect(shutdown)
 
-env.AuctionAuto = { stop = shutdown, start = startRun, config = CONFIG }
+env.AuctionAuto = { stop = shutdown, start = startRun, scan = scanItems, config = CONFIG, picker = picker }
 
+updatePickLabel()
 log("menu đã sẵn sàng. Nếu không thấy menu: bấm RightCtrl, hoặc xem console (F9).")
 if CONFIG.AUTO_START then startRun() end
